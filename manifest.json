@@ -1,0 +1,9 @@
+{
+  "id": "blog-publisher",
+  "name": "Blog Publisher",
+  "version": "1.0.0",
+  "minAppVersion": "1.0.0",
+  "description": "Publish Obsidian notes to your blog via GitHub API",
+  "author": "Raspberry",
+  "isDesktopOnly": false
+}
