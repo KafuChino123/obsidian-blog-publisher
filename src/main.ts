@@ -1,8 +1,12 @@
-import { Notice, Plugin, TFile, moment } from "obsidian";
+import { Notice, Plugin, TFile, TFolder, moment } from "obsidian";
 import { BlogPublisherSettingTab, DEFAULT_SETTINGS } from "./settings";
 import { PublishedListView, VIEW_TYPE_PUBLISHED } from "./views";
 import { parseNote, toSlug } from "./parser";
+import type { ImageRef } from "./parser";
 import { publishPost } from "./publisher";
+import type { ImageUpload } from "./publisher";
+import { PublishPreviewModal } from "./preview-modal";
+import type { PreviewData } from "./preview-modal";
 import type { PluginSettings, PublishedData, PublishedPost } from "./types";
 
 export default class BlogPublisherPlugin extends Plugin {
@@ -20,30 +24,34 @@ export default class BlogPublisherPlugin extends Plugin {
       (leaf) => new PublishedListView(leaf, this),
     );
 
+    // Publish Chinese only
     this.addCommand({
       id: "publish-post",
-      name: "Publish to Blog",
+      name: "Publish to Blog (Chinese)",
       editorCallback: async () => {
         await this.publishCurrentNote("zh");
       },
     });
 
+    // Publish English only
     this.addCommand({
       id: "publish-translation",
-      name: "Publish as English Translation",
+      name: "Publish to Blog (English)",
       editorCallback: async () => {
         await this.publishCurrentNote("en");
       },
     });
 
+    // Preview & Publish with modal
     this.addCommand({
-      id: "publish-bilingual",
-      name: "Publish Bilingual (Chinese + English)",
+      id: "publish-preview",
+      name: "Preview & Publish",
       editorCallback: async () => {
-        await this.publishBilingual();
+        await this.openPreviewModal();
       },
     });
 
+    // Open published list
     this.addCommand({
       id: "open-published-list",
       name: "Open Published Posts List",
@@ -57,29 +65,127 @@ export default class BlogPublisherPlugin extends Plugin {
     });
   }
 
+  // ─── Preview Modal ─────────────────────────────────────
+
+  private async openPreviewModal(): Promise<void> {
+    const file = this.app.workspace.getActiveFile();
+    if (!file || !(file instanceof TFile)) {
+      new Notice("No active file.");
+      return;
+    }
+    if (!this.settings.githubToken) {
+      new Notice("Please configure your GitHub token in settings.");
+      return;
+    }
+
+    const isEn = file.basename.endsWith(".en");
+    const baseSlug = isEn ? file.basename.replace(/\.en$/, "") : file.basename;
+    const slug = toSlug(baseSlug);
+
+    // Read Chinese version
+    const zhFilename = `${baseSlug}.md`;
+    const zhFilePath = file.path.replace(file.name, zhFilename);
+    const zhFile = this.app.vault.getAbstractFileByPath(zhFilePath);
+    let zhContent = "";
+    let zhTitle = slug;
+    let tags: string[] = [];
+
+    if (zhFile && zhFile instanceof TFile) {
+      const raw = await this.app.vault.read(zhFile);
+      const parsed = parseNote(raw);
+      zhContent = parsed.content;
+      zhTitle = parsed.title;
+      tags = parsed.tags;
+    } else if (!isEn) {
+      // Current file IS the Chinese version
+      const raw = await this.app.vault.read(file);
+      const parsed = parseNote(raw);
+      zhContent = parsed.content;
+      zhTitle = parsed.title;
+      tags = parsed.tags;
+    }
+
+    // Read English version
+    const enFilename = `${baseSlug}.en.md`;
+    const enFilePath = file.path.replace(file.name, enFilename);
+    const enFile = this.app.vault.getAbstractFileByPath(enFilePath);
+    let enContent: string | null = null;
+    let enTitle: string | null = null;
+
+    if (enFile && enFile instanceof TFile) {
+      const raw = await this.app.vault.read(enFile);
+      const parsed = parseNote(raw);
+      enContent = parsed.content;
+      enTitle = parsed.title;
+    } else if (isEn) {
+      const raw = await this.app.vault.read(file);
+      const parsed = parseNote(raw);
+      enContent = parsed.content;
+      enTitle = parsed.title;
+    }
+
+    const data: PreviewData = {
+      slug,
+      zhContent,
+      enContent,
+      zhTitle,
+      enTitle,
+      tags,
+    };
+
+    new PublishPreviewModal(this.app, data, async (mode) => {
+      if (mode === "zh") {
+        await this.doPublish(slug, zhFile instanceof TFile ? zhFile : file, "zh");
+      } else if (mode === "en") {
+        const ef = enFile instanceof TFile ? enFile : file;
+        await this.doPublish(slug, ef, "en");
+      } else {
+        // both
+        const zf = zhFile instanceof TFile ? zhFile : file;
+        await this.doPublish(slug, zf, "zh");
+        if (enFile && enFile instanceof TFile) {
+          await this.doPublish(slug, enFile, "en");
+        } else if (isEn) {
+          await this.doPublish(slug, file, "en");
+        }
+      }
+    });
+  }
+
+  // ─── Publish Logic ─────────────────────────────────────
+
   async publishCurrentNote(language: "zh" | "en"): Promise<void> {
     const file = this.app.workspace.getActiveFile();
     if (!file || !(file instanceof TFile)) {
       new Notice("No active file to publish.");
       return;
     }
-
     if (!this.settings.githubToken) {
       new Notice("Please configure your GitHub token in settings.");
       return;
     }
 
+    const isEn = file.basename.endsWith(".en");
+    const baseSlug = isEn ? file.basename.replace(/\.en$/, "") : file.basename;
+    const slug = toSlug(baseSlug);
+
+    await this.doPublish(slug, file, language);
+  }
+
+  private async doPublish(
+    slug: string,
+    file: TFile,
+    language: "zh" | "en",
+  ): Promise<void> {
     try {
-      new Notice(`Publishing ${file.basename}...`);
+      new Notice(`Publishing ${slug} (${language})...`);
 
       const rawContent = await this.app.vault.read(file);
       const parsed = parseNote(rawContent);
-      const slug = toSlug(file.basename);
 
       const createdAt = moment(file.stat.ctime).format("YYYY-MM-DD");
       const updatedAt = moment(Date.now()).format("YYYY-MM-DD");
 
-      // Check if already published
       const existing = this.publishedData.posts.find(
         (p) => p.slug === slug && p.language === language,
       );
@@ -90,6 +196,9 @@ export default class BlogPublisherPlugin extends Plugin {
         updatedAt,
       };
 
+      // Resolve images
+      const images = await this.resolveImages(file, parsed.images);
+
       const result = await publishPost(
         this.settings,
         slug,
@@ -97,39 +206,17 @@ export default class BlogPublisherPlugin extends Plugin {
         meta,
         language,
         existing,
+        images,
       );
 
-      // Update published data
-      if (existing) {
-        existing.sha = result.sha;
-        existing.metaSha = result.metaSha;
-        existing.updatedAt = updatedAt;
-        existing.localPath = file.path;
-      } else {
-        const newPost: PublishedPost = {
-          slug,
-          localPath: file.path,
-          publishedAt: updatedAt,
-          updatedAt,
-          createdAt: meta.createdAt,
-          sha: result.sha,
-          metaSha: result.metaSha,
-          language,
-        };
-
-        // Link translations
-        if (language === "en") {
-          const zhPost = this.publishedData.posts.find(
-            (p) => p.slug === slug && p.language === "zh",
-          );
-          if (zhPost) {
-            newPost.linkedSlug = slug;
-            zhPost.linkedSlug = slug;
-          }
-        }
-
-        this.publishedData.posts.push(newPost);
-      }
+      this.updatePublishedRecord(
+        slug,
+        language,
+        file.path,
+        result,
+        meta.createdAt,
+        updatedAt,
+      );
 
       await this.savePublishedData();
       this.refreshView();
@@ -144,105 +231,29 @@ export default class BlogPublisherPlugin extends Plugin {
     }
   }
 
-  async publishBilingual(): Promise<void> {
-    const file = this.app.workspace.getActiveFile();
-    if (!file || !(file instanceof TFile)) {
-      new Notice("No active file to publish.");
-      return;
-    }
+  private async resolveImages(
+    noteFile: TFile,
+    imageRefs: ImageRef[],
+  ): Promise<ImageUpload[]> {
+    const uploads: ImageUpload[] = [];
 
-    if (!this.settings.githubToken) {
-      new Notice("Please configure your GitHub token in settings.");
-      return;
-    }
-
-    // Determine which file is zh, which is en
-    // Convention: "note.md" = zh, "note.en.md" = en
-    const isEn = file.basename.endsWith(".en");
-    const baseSlug = isEn
-      ? file.basename.replace(/\.en$/, "")
-      : file.basename;
-    const enFilename = `${baseSlug}.en.md`;
-    const zhFilename = `${baseSlug}.md`;
-
-    const zhFile = this.app.vault.getAbstractFileByPath(
-      file.path.replace(file.name, zhFilename),
-    );
-    const enFile = this.app.vault.getAbstractFileByPath(
-      file.path.replace(file.name, enFilename),
-    );
-
-    if (!zhFile || !(zhFile instanceof TFile)) {
-      new Notice(`Chinese version not found: ${zhFilename}`);
-      return;
-    }
-    if (!enFile || !(enFile instanceof TFile)) {
-      new Notice(`English version not found: ${enFilename}`);
-      return;
-    }
-
-    try {
-      const slug = toSlug(baseSlug);
-      new Notice(`Publishing bilingual: ${slug}...`);
-
-      // Parse both versions
-      const zhContent = await this.app.vault.read(zhFile);
-      const enContent = await this.app.vault.read(enFile);
-      const zhParsed = parseNote(zhContent);
-      const enParsed = parseNote(enContent);
-
-      const createdAt = moment(zhFile.stat.ctime).format("YYYY-MM-DD");
-      const updatedAt = moment(Date.now()).format("YYYY-MM-DD");
-
-      const existingZh = this.publishedData.posts.find(
-        (p) => p.slug === slug && p.language === "zh",
-      );
-      const existingEn = this.publishedData.posts.find(
-        (p) => p.slug === slug && p.language === "en",
+    for (const ref of imageRefs) {
+      // Search for the image file in the vault
+      const imageFile = this.app.metadataCache.getFirstLinkpathDest(
+        ref.filename,
+        noteFile.path,
       );
 
-      // Use zh tags for meta
-      const meta = {
-        tags: zhParsed.tags,
-        createdAt: existingZh?.createdAt || createdAt,
-        updatedAt,
-      };
-
-      // Publish Chinese version
-      const zhResult = await publishPost(
-        this.settings,
-        slug,
-        zhParsed.content,
-        meta,
-        "zh",
-        existingZh,
-      );
-
-      // Publish English version (meta.json is shared, publisher handles merge)
-      const enResult = await publishPost(
-        this.settings,
-        slug,
-        enParsed.content,
-        { ...meta, tags: enParsed.tags.length > 0 ? enParsed.tags : zhParsed.tags },
-        "en",
-        existingEn,
-      );
-
-      // Update tracking data
-      this.updatePublishedRecord(slug, "zh", zhFile.path, zhResult, meta.createdAt, updatedAt);
-      this.updatePublishedRecord(slug, "en", enFile.path, enResult, meta.createdAt, updatedAt);
-
-      await this.savePublishedData();
-      this.refreshView();
-
-      new Notice(`Published bilingual: ${zhParsed.title}`);
-    } catch (error) {
-      console.error("Failed to publish bilingual:", error);
-      new Notice(
-        `Failed to publish: ${error instanceof Error ? error.message : "Unknown error"}`,
-      );
+      if (imageFile && imageFile instanceof TFile) {
+        const buffer = await this.app.vault.readBinary(imageFile);
+        uploads.push({ filename: ref.filename, buffer });
+      }
     }
+
+    return uploads;
   }
+
+  // ─── Record Management ─────────────────────────────────
 
   private updatePublishedRecord(
     slug: string,
@@ -275,6 +286,8 @@ export default class BlogPublisherPlugin extends Plugin {
     }
   }
 
+  // ─── View ──────────────────────────────────────────────
+
   async activateView(): Promise<void> {
     const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_PUBLISHED);
     if (existing.length > 0) {
@@ -297,6 +310,8 @@ export default class BlogPublisherPlugin extends Plugin {
       }
     }
   }
+
+  // ─── Data Persistence ──────────────────────────────────
 
   async loadSettings(): Promise<void> {
     const data = await this.loadData();

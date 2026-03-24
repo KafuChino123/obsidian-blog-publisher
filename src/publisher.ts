@@ -29,8 +29,7 @@ async function getFileSha(
   }
 }
 
-function encodeContent(content: string): string {
-  // Use TextEncoder for proper UTF-8 → base64 encoding
+function encodeTextContent(content: string): string {
   const bytes = new TextEncoder().encode(content);
   let binary = "";
   for (let i = 0; i < bytes.length; i++) {
@@ -39,7 +38,16 @@ function encodeContent(content: string): string {
   return btoa(binary);
 }
 
-async function uploadFile(
+function encodeBinaryContent(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+async function uploadTextFile(
   settings: PluginSettings,
   filePath: string,
   content: string,
@@ -48,7 +56,7 @@ async function uploadFile(
 ): Promise<string> {
   const body: Record<string, string> = {
     message,
-    content: encodeContent(content),
+    content: encodeTextContent(content),
     branch: settings.branch,
   };
   if (sha) {
@@ -65,6 +73,37 @@ async function uploadFile(
   return response.json.content.sha;
 }
 
+async function uploadBinaryFile(
+  settings: PluginSettings,
+  filePath: string,
+  buffer: ArrayBuffer,
+  message: string,
+  sha?: string | null,
+): Promise<string> {
+  const body: Record<string, string> = {
+    message,
+    content: encodeBinaryContent(buffer),
+    branch: settings.branch,
+  };
+  if (sha) {
+    body.sha = sha;
+  }
+
+  const response = await requestUrl({
+    url: apiUrl(settings, filePath),
+    headers: apiHeaders(settings.githubToken),
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+
+  return response.json.content.sha;
+}
+
+export interface ImageUpload {
+  filename: string;
+  buffer: ArrayBuffer;
+}
+
 export async function publishPost(
   settings: PluginSettings,
   slug: string,
@@ -72,10 +111,12 @@ export async function publishPost(
   meta: { tags: string[]; createdAt: string; updatedAt: string },
   language: "zh" | "en" = "zh",
   existingPost?: PublishedPost,
+  images?: ImageUpload[],
 ): Promise<{ sha: string; metaSha: string }> {
-  const suffix = language === "en" ? ".en.mdx" : ".mdx";
-  const mdxPath = `${settings.contentPath}/${slug}${suffix}`;
-  const metaPath = `${settings.contentPath}/${slug}.meta.json`;
+  // Folder-based paths: content/posts/{slug}/index.mdx
+  const suffix = language === "en" ? "index.en.mdx" : "index.mdx";
+  const mdxPath = `${settings.contentPath}/${slug}/${suffix}`;
+  const metaPath = `${settings.contentPath}/${slug}/meta.json`;
 
   const mdxSha = existingPost?.sha || (await getFileSha(settings, mdxPath));
   const metaSha =
@@ -83,17 +124,32 @@ export async function publishPost(
 
   const isUpdate = !!mdxSha;
   const commitMessage = isUpdate
-    ? `update: ${slug}${suffix}`
-    : `publish: ${slug}${suffix}`;
+    ? `update: ${slug}/${suffix}`
+    : `publish: ${slug}/${suffix}`;
 
   // Upload MDX
-  const newMdxSha = await uploadFile(
+  const newMdxSha = await uploadTextFile(
     settings,
     mdxPath,
     content,
     commitMessage,
     mdxSha,
   );
+
+  // Upload images to public/images/{slug}/
+  if (images && images.length > 0) {
+    for (const img of images) {
+      const imgPath = `public/images/${slug}/${img.filename}`;
+      const imgSha = await getFileSha(settings, imgPath);
+      await uploadBinaryFile(
+        settings,
+        imgPath,
+        img.buffer,
+        `upload image: ${slug}/${img.filename}`,
+        imgSha,
+      );
+    }
+  }
 
   // Read existing meta to merge (translations share one meta.json)
   let existingMeta: Record<string, unknown> = {};
@@ -126,9 +182,7 @@ export async function publishPost(
     ? `update meta: ${slug}`
     : `publish meta: ${slug}`;
 
-  // Need to re-fetch metaSha since the first upload may have changed it
-  // Actually, if we just uploaded the mdx, the meta sha hasn't changed
-  const newMetaSha = await uploadFile(
+  const newMetaSha = await uploadTextFile(
     settings,
     metaPath,
     JSON.stringify(newMeta, null, 2) + "\n",
